@@ -1,0 +1,7 @@
+*.img
+*.bin
+*.ubi
+*.log
+__pycache__/
+*.pyc
+extracted/

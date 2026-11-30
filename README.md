@@ -1,0 +1,68 @@
+# Intelbras IH 3000 (02.03.44) Community Firmware Patcher
+
+A standalone, **Bring-Your-Own-Firmware (BYOF)** Python patcher for the **Intelbras IH 3000** (Qualcomm IPQ5018 + QCN6122, official firmware `GX-3000_IH-3000_02.03.44.img`).
+
+> **Note:** This repository contains **no** vendor firmware images or proprietary binaries. You download the official firmware directly from Intelbras and apply the patches locally on your own machine.
+
+---
+
+## Fixes Included
+
+| # | Target File | Issue Fixed |
+|---|---|---|
+| 1 | `/lib/netifd/dhcpv6.script` | **PPPoE + IPv6 ~30s Ethernet drops:** Comments out the unconditional `network_phy lan_ipv6` call that power-cycled the LAN PHY on every IPv6 Router Advertisement update. |
+| 2 | `/lib/functions/repacd-map.sh` | **Open (passwordless) `mapsig-*` Wi-Fi bug:** Prevents unprovisioned EasyMesh Agent placeholder VAPs from silently downgrading to `encryption='none'`; enforces `psk2+ccmp` (WPA2-AES) while avoiding `hidden='1'` (which triggers a `hostapd.sh` WPS 2.0 `read -s -n 1` boot hang). |
+| 3 | `/lib/easymesh.sh` | **Multi-vendor EasyMesh R2 defaults:** Sets `MapPFCompliant=1`, `MapVersionEnabled=2`, `OverrideVapConfigEnable=0`, `MapTrafficSeparationEnable=0`, `NumberOfVLANSupported=0`, and `EnableQCapability=0` for Agent mode. |
+| 4 | `/usr/sbin/wsplcd-map` | **Zeroed WSC M1 capability flags (ARM32 binary bug):** Patches 11 instructions (45 bytes) so `wsplcd-map` advertises spec-compliant WSC M1 attributes (`AuthTypeFlags=0x0023`, `EncrTypeFlags=0x000d`, `ConnTypeFlags=0x01`, `ConfigMethods=0x0680`, `WPSState=0x02`, `OSVersion`) instead of `0x0000`. |
+| 5 | `/webapps/web/js/pages/Wifi_Configuration.js` | **Unlock Extender Wi-Fi settings:** Unlocks SSID, security mode, password, and Dual Band fields on the **Básico** Wi-Fi page when in Extender (Agent) mode, while keeping **Ocultar SSID** disabled to prevent the `hostapd.sh` WPS hang. |
+
+---
+
+## Requirements
+
+- **Python 3.8+** (standard library only — zero `pip` dependencies)
+- Official Intelbras firmware file: **`GX-3000_IH-3000_02.03.44.img`**
+  - Expected SHA-256: `6a67fc9bc7d9bd80b59e04c149f5c33505c97db20634c0e0a8facfaf3b942dc1`
+
+---
+
+## Usage
+
+```bash
+# 1. Place the official GX-3000_IH-3000_02.03.44.img in this directory
+# 2. Run the patcher
+python3 patch_ih3000.py GX-3000_IH-3000_02.03.44.img -o GX-3000_IH-3000_02.03.44-patched.img
+```
+
+With all 5 default fixes enabled, the script produces a deterministic, verified image:
+- **Output SHA-256:** `b1138f343551692a0151a18e4de43ff69253046b6c3c5cc858ec5bc0dd9b93d9`
+- **FIT Header MD5:** `abfbff722164fa75e14b333e2c0b8e8f`
+- **UBI Volume CRC32:** `0xfadd8a71`
+
+### Optional Flags
+
+You can selectively skip individual fixes if desired:
+
+```bash
+python3 patch_ih3000.py GX-3000_IH-3000_02.03.44.img \
+  --skip-wifi-ui \
+  -o custom-patched.img
+```
+
+Run `python3 patch_ih3000.py --help` to see all options (`--skip-ipv6`, `--skip-easymesh`, `--skip-wsplcd-m1`, `--skip-wifi-ui`, `--no-verify`).
+
+---
+
+## Flashing
+
+1. Upload the generated `.img` file through the IH 3000 WebUI (**System → Firmware Upgrade**).
+2. Wait for the router to finish flashing and reboot (do not power off during the upgrade).
+3. If you use Extender mode, perform a hard refresh (`Ctrl+Shift+R`) in your browser on the **Wi-Fi → Básico** page to load the unlocked UI.
+
+---
+
+## Disclaimer & License
+
+- **Unofficial community project:** Not affiliated with, endorsed by, or supported by Intelbras or Qualcomm.
+- **No warranty:** Modifying and flashing router firmware carries inherent risk. Use at your own risk.
+- **License:** The patcher script and extraction tools in this repository are licensed under the [MIT License](LICENSE).

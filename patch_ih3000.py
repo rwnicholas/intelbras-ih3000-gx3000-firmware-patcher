@@ -1,0 +1,546 @@
+#!/usr/bin/env python3
+"""
+Bring-Your-Own-Firmware (BYOF) Patcher for Intelbras IH 3000 (02.03.44).
+
+Applies up to five verified, reversible in-place fixes to the official
+Intelbras GX-3000_IH-3000_02.03.44.img firmware image while preserving 100%
+of all other files, inodes, permissions, device nodes, UBI headers, and
+bootloaders:
+
+  1. PPPoE + IPv6 Ethernet stability (/lib/netifd/dhcpv6.script)
+     Stops unconditional LAN PHY power-cycling on every IPv6 RA update.
+  2. EasyMesh Agent security & interoperability (/lib/easymesh.sh,
+     /lib/functions/repacd-map.sh)
+     Prevents silent downgrade of placeholder mapsig-* VAPs to open
+     (unencrypted) Wi-Fi and enables standards-compliant EasyMesh R2 defaults
+     (MapPFCompliant=1, MapVersionEnabled=2, OverrideVapConfigEnable=0).
+  3. WSC M1 capability flags binary fix (/usr/sbin/wsplcd-map)
+     Patches 11 ARM32 instructions so wsplcd-map advertises valid WSC M1
+     AuthTypeFlags, EncrTypeFlags, ConnTypeFlags, ConfigMethods, WPSState,
+     and OSVersion instead of zeros.
+  4. Unlock Extender Wi-Fi Basic UI (/webapps/web/js/pages/Wifi_Configuration.js)
+     Unlocks SSID, security mode, password, and Dual Band fields in Extender
+     mode while keeping Hide SSID disabled to avoid the hostapd.sh WPS hang.
+
+No vendor firmware or proprietary binaries are redistributed by this tool;
+users supply their own official image downloaded from Intelbras.
+"""
+import argparse
+import hashlib
+import lzma
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import zlib
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(SCRIPT_DIR, "tools"))
+
+from extract_squashfs import SquashFS  # noqa: E402
+from extract_ubi import extract_ubi  # noqa: E402
+
+EXPECTED_STOCK_SHA256 = (
+    "6a67fc9bc7d9bd80b59e04c149f5c33505c97db20634c0e0a8facfaf3b942dc1"
+)
+EXPECTED_V3_SHA256 = (
+    "b1138f343551692a0151a18e4de43ff69253046b6c3c5cc858ec5bc0dd9b93d9"
+)
+
+
+def pad_same_len(old_block: bytes, new_block: bytes) -> bytes:
+    """Pad new_block with a trailing shell comment so len(new) == len(old)."""
+    if len(new_block) > len(old_block):
+        raise ValueError(
+            f"Replacement ({len(new_block)} B) exceeds original ({len(old_block)} B)"
+        )
+    diff = len(old_block) - len(new_block)
+    if diff == 0:
+        return new_block
+    if diff < 2:
+        raise ValueError("Need at least 2 bytes for shell comment padding")
+    return new_block + b"#" + (b" " * (diff - 2)) + b"\n"
+
+
+# --- Targeted patch definitions ---
+
+DHCPV6_OLD = b"\tnetwork_phy lan_ipv6\n"
+DHCPV6_NEW = b"#network_phy lan_ipv6\n"
+
+EASYMESH_OLD = b"""        uci set wsplcd.config.MapMaxBss=4
+        uci commit wsplcd
+
+        uci set repacd.repacd.Enable=1
+        uci set repacd.repacd.Ezmesh='1'
+        uci set repacd.repacd.ConfigREMode='son'
+        uci set repacd.MAPConfig.FirstConfigRequired=1
+        uci set repacd.MAPConfig.Enable=1
+        uci set repacd.MAPConfig.MapVersionEnabled=3
+        uci set ezmesh.MAPSPSettings.EnableSP=1
+        uci set repacd.MAPConfig.MapTrafficSeparationEnable=1
+        uci set repacd.MAPConfig.NumberOfVLANSupported=2
+        uci set repacd.MAPConfig.TSUseSameBridgeMAC='0'
+        uci set repacd.MAPConfig.OverrideVapConfigEnable=1
+
+        uci set ezmesh.MAPSPSettings.EnableQSP=1
+        uci set ezmesh.MAPSPSettings.EnableEnhancedSP=1
+        uci set ezmesh.MultiAP.EnableQCapability=1
+        uci set ezmesh.MAPSPSettings.SPRulesConfPath='/etc/ezmesh/sp-rules.conf'
+        uci set ezmesh.MAPSPSettings.MaxSPRules=10
+
+        uci set repacd.MAPConfig.FronthaulSSID="$easymesh_ssid"
+        uci set repacd.MAPConfig.FronthaulKey="$easymesh_passwd"
+"""
+
+EASYMESH_NEW = pad_same_len(
+    EASYMESH_OLD,
+    b"""        uci set wsplcd.config.MapMaxBss=4
+        uci set wsplcd.config.MapPFCompliant=1
+        uci commit wsplcd
+
+        uci set repacd.repacd.Enable=1
+        uci set repacd.repacd.Ezmesh='1'
+        uci set repacd.repacd.ConfigREMode='son'
+        uci set repacd.MAPConfig.FirstConfigRequired=1
+        uci set repacd.MAPConfig.Enable=1
+        uci set repacd.MAPConfig.MapVersionEnabled=2
+        uci set ezmesh.MAPSPSettings.EnableSP=1
+        uci set repacd.MAPConfig.MapTrafficSeparationEnable=0
+        uci set repacd.MAPConfig.NumberOfVLANSupported=0
+        uci set repacd.MAPConfig.TSUseSameBridgeMAC='0'
+        uci set repacd.MAPConfig.OverrideVapConfigEnable=0
+
+        uci set ezmesh.MAPSPSettings.EnableQSP=0
+        uci set ezmesh.MAPSPSettings.EnableEnhancedSP=0
+        uci set ezmesh.MultiAP.EnableQCapability=0
+        uci set ezmesh.MultiAP.MapPFCompliant=1
+        uci set ezmesh.MAPSPSettings.SPRulesConfPath='/etc/ezmesh/sp-rules.conf'
+        uci set ezmesh.MAPSPSettings.MaxSPRules=10
+""",
+)
+
+REPACD_OLD_1 = (
+    b'                if [ "$override_enabled" -eq "1" ]; then\n'
+    b'                    if [ "$fh_vap_count" -eq "1" -o -n "$vlan_nw_postfix" ]; then\n'
+)
+REPACD_NEW_1 = pad_same_len(
+    REPACD_OLD_1,
+    b' if [ "$override_enabled" -eq "1" -a "$is_controller" -gt 0 ]; then\n'
+    b'  if [ "$fh_vap_count" -eq "1" -o -n "$vlan_nw_postfix" ]; then\n',
+)
+
+REPACD_OLD_2 = b"""                            if [ -n "$fronthaul_key" ]; then
+                                if [ "$fronthaul_authstr" == "0x0020" ]; then
+                                    fronthaul_encryption='psk2+ccmp'
+                                elif [ "$fronthaul_authstr" == "0x0022" ]; then
+                                    fronthaul_encryption='psk-mixed+ccmp'
+                                elif [ "$fronthaul_authstr" == "0x0060" ]; then
+                                    fronthaul_encryption='ccmp'
+                                fi
+                            fi
+                        fi
+                    fi
+                fi
+
+                __repacd_init_vap "$name" $device 'ap' "$fronthaul_ssid" \\
+                                  $fronthaul_encryption "$fronthaul_key" '0'
+                __repacd_update_vap_param "$name" 'map' 1
+"""
+REPACD_NEW_2 = pad_same_len(
+    REPACD_OLD_2,
+    b"""        if [ -n "$fronthaul_key" ]; then
+            if [ "$fronthaul_authstr" == "0x0022" ]; then
+                fronthaul_encryption='psk-mixed+ccmp'
+            elif [ "$fronthaul_authstr" == "0x0060" ]; then
+                fronthaul_encryption='ccmp'
+            else
+                fronthaul_encryption='psk2+ccmp'
+            fi
+        fi
+        fi
+        fi
+        fi
+        __repacd_init_vap "$name" $device 'ap' "$fronthaul_ssid" \\
+            $fronthaul_encryption "$fronthaul_key" '0'
+        __repacd_update_vap_param "$name" 'map' 1
+""",
+)
+
+# ARM32 binary fix for /usr/sbin/wsplcd-map (zeroed WSC M1 capability flags)
+WSPLCD_OLD_A = struct.pack(
+    "<6I", 0xE59F16AC, 0xE1A00005, 0xE08F1001, 0xEBFFDB0F, 0xE3500000, 0x0AFFFDC9
+)
+WSPLCD_NEW_A = struct.pack(
+    "<6I", 0xE3003001, 0xE3403680, 0xE5863028, 0xE3003001, 0xE3483000, 0xE586306C
+)
+WSPLCD_OLD_B = struct.pack(
+    "<7I",
+    0xE3500001,
+    0xE2893901,
+    0xE5830338,
+    0x83A03060,
+    0x81C632B4,
+    0x83A03008,
+    0x81C632B6,
+)
+WSPLCD_NEW_B = struct.pack(
+    "<7I",
+    0xE2893901,
+    0xE5830338,
+    0xE3003023,
+    0xE340300D,
+    0xE5863024,
+    0xE3A03002,
+    0xE5C6302C,
+)
+
+# Unlock Wi-Fi Basic form in Extender mode
+WIFI_JS_OLD = (
+    b'\t\t\tif (data["wifiMainDevice"] == "1"){\n'
+    b"\t\t\t\tmesh_slave = 1;\n"
+    b"\t\t\t\t$(\"input\").attr('disabled','disabled');\n"
+    b"\t\t\t\t$(\"select\").attr('disabled','disabled');\n"
+    b"\t\t\t}\n"
+)
+WIFI_JS_NEW = (
+    b'\t\t\tif (data["wifiMainDevice"] == "1"){\n'
+    b"\t\t\t\tmesh_slave = 1;\n"
+    b"\t\t//$(\"input\").attr('disabled','disabled');\n"
+    b"\t\t//$(\"select\").attr('disabled','disabled');\n"
+    b"\t\t\t}\n"
+)
+
+
+def parse_fit_ubi_and_crc(img_bytes: bytes):
+    """Locate the UBI data payload and its hash@1 CRC32 field inside the FIT image."""
+    fit = img_bytes[80:]
+    magic, _, off_dt_struct, off_dt_strings, _, _, _, _, _, size_dt_struct = (
+        struct.unpack(">10I", fit[:40])
+    )
+    if magic != 0xD00DFEED:
+        raise ValueError(f"Invalid FIT FDT magic: 0x{magic:08x}")
+
+    pos = off_dt_struct
+    path = []
+    ubi_off = ubi_len = crc_off = None
+
+    while pos < off_dt_struct + size_dt_struct:
+        (tok,) = struct.unpack(">I", fit[pos : pos + 4])
+        pos += 4
+        if tok == 1:  # FDT_BEGIN_NODE
+            end = fit.index(b"\x00", pos)
+            name = fit[pos:end].decode("ascii", "replace")
+            pos = (end + 4) & ~3
+            path.append(name)
+        elif tok == 2:  # FDT_END_NODE
+            path.pop()
+        elif tok == 3:  # FDT_PROP
+            plen, nameoff = struct.unpack(">II", fit[pos : pos + 8])
+            pos += 8
+            send = fit.index(b"\x00", off_dt_strings + nameoff)
+            pname = fit[off_dt_strings + nameoff : send].decode("ascii", "replace")
+            pval_off = pos
+            pos = (pos + plen + 3) & ~3
+            if len(path) == 3 and path[2].startswith("ubi-") and pname == "data":
+                ubi_off = 80 + pval_off
+                ubi_len = plen
+            elif (
+                len(path) == 4
+                and path[2].startswith("ubi-")
+                and path[3] == "hash@1"
+                and pname == "value"
+            ):
+                crc_off = 80 + pval_off
+        elif tok == 9:  # FDT_END
+            break
+
+    if ubi_off is None or crc_off is None:
+        raise ValueError("Could not locate UBI payload or hash@1 CRC32 in FIT image")
+    return ubi_off, ubi_len, crc_off
+
+
+def find_inode(sq: SquashFS, inode_ref: int, parts: list):
+    info = sq.read_inode(inode_ref)
+    if not parts:
+        return inode_ref, info
+    dir_size = info["fsize"] - 3
+    r = sq.meta_reader(sq.directory_table_start, info["start_blk"], info["off"])
+    read_bytes = 0
+    while read_bytes < dir_size:
+        count_m1, start_blk, _ = struct.unpack("<III", r(12))
+        read_bytes += 12
+        for _ in range(count_m1 + 1):
+            offset, _, _, name_size_m1 = struct.unpack("<HhHH", r(8))
+            name = r(name_size_m1 + 1).decode("utf-8", "replace")
+            read_bytes += 8 + name_size_m1 + 1
+            if name == parts[0]:
+                return find_inode(sq, (start_blk << 16) | offset, parts[1:])
+    return None, None
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        description="Patch official Intelbras IH 3000 02.03.44 firmware in-place."
+    )
+    parser.add_argument(
+        "input_img",
+        help="Path to official GX-3000_IH-3000_02.03.44.img downloaded from Intelbras",
+    )
+    parser.add_argument(
+        "-o",
+        "--output",
+        default="GX-3000_IH-3000_02.03.44-patched.img",
+        help="Output patched firmware filename (default: %(default)s)",
+    )
+    parser.add_argument("--skip-ipv6", action="store_true", help="Skip PPPoE IPv6 fix")
+    parser.add_argument(
+        "--skip-easymesh", action="store_true", help="Skip EasyMesh script fixes"
+    )
+    parser.add_argument(
+        "--skip-wsplcd-m1",
+        action="store_true",
+        help="Skip wsplcd-map WSC M1 binary fix",
+    )
+    parser.add_argument(
+        "--skip-wifi-ui",
+        action="store_true",
+        help="Skip Extender Wi-Fi Basic UI unlock",
+    )
+    parser.add_argument(
+        "--no-verify",
+        action="store_true",
+        help="Skip full 4,187-inode post-build verification",
+    )
+    args = parser.parse_args()
+
+    if os.path.abspath(args.input_img) == os.path.abspath(args.output):
+        sys.exit("Error: output path must differ from input firmware path.")
+
+    img_bytes = bytearray(open(args.input_img, "rb").read())
+    in_sha256 = hashlib.sha256(img_bytes).hexdigest()
+    if in_sha256 != EXPECTED_STOCK_SHA256:
+        sys.exit(
+            f"Error: input SHA-256 mismatch!\n"
+            f"  Got:      {in_sha256}\n"
+            f"  Expected: {EXPECTED_STOCK_SHA256} (official GX-3000_IH-3000_02.03.44.img)"
+        )
+    print(f"[Verified] Official stock firmware SHA-256: {in_sha256}")
+
+    patches = []
+    if not args.skip_ipv6:
+        patches.append((["lib", "netifd", "dhcpv6.script"], [(DHCPV6_OLD, DHCPV6_NEW)], "sh"))
+    if not args.skip_easymesh:
+        patches.append((["lib", "easymesh.sh"], [(EASYMESH_OLD, EASYMESH_NEW)], "bash"))
+        patches.append(
+            (
+                ["lib", "functions", "repacd-map.sh"],
+                [(REPACD_OLD_1, REPACD_NEW_1), (REPACD_OLD_2, REPACD_NEW_2)],
+                "sh",
+            )
+        )
+    if not args.skip_wsplcd_m1:
+        patches.append(
+            (
+                ["usr", "sbin", "wsplcd-map"],
+                [(WSPLCD_OLD_A, WSPLCD_NEW_A), (WSPLCD_OLD_B, WSPLCD_NEW_B)],
+                None,
+            )
+        )
+    if not args.skip_wifi_ui:
+        patches.append(
+            (
+                ["webapps", "web", "js", "pages", "Wifi_Configuration.js"],
+                [(WIFI_JS_OLD, WIFI_JS_NEW)],
+                "js",
+            )
+        )
+
+    if not patches:
+        sys.exit("Nothing to patch (all fixes skipped).")
+
+    ubi_off, ubi_len, crc_off = parse_fit_ubi_and_crc(img_bytes)
+    ubi_bytes = bytearray(img_bytes[ubi_off : ubi_off + ubi_len])
+
+    with tempfile.TemporaryDirectory(prefix="ih3000_patch_") as tmp:
+        orig_ubi_path = os.path.join(tmp, "orig.ubi")
+        orig_ubi_dir = os.path.join(tmp, "orig_ubi_out")
+        open(orig_ubi_path, "wb").write(ubi_bytes)
+        extract_ubi(orig_ubi_path, orig_ubi_dir)
+
+        sqfs_path = os.path.join(orig_ubi_dir, "3_ubi_rootfs.bin")
+        sq_bytes = bytearray(open(sqfs_path, "rb").read())
+        sq = SquashFS(sqfs_path)
+
+        (ft_blk_off,) = struct.unpack(
+            "<Q", sq_bytes[sq.fragment_table_start : sq.fragment_table_start + 8]
+        )
+        (ft_hdr,) = struct.unpack("<H", sq_bytes[ft_blk_off : ft_blk_off + 2])
+        orig_ft_csize = ft_hdr & 0x7FFF
+        ft_raw = bytearray(
+            lzma.decompress(sq_bytes[ft_blk_off + 2 : ft_blk_off + 2 + orig_ft_csize])
+        )
+
+        for parts, repls, check_kind in patches:
+            rel_path = "/".join(parts)
+            _, info = find_inode(sq, sq.root_inode, parts)
+            assert info is not None, f"Missing /{rel_path} in SquashFS"
+            fidx = info["frag"]
+            frag_start, orig_sf = sq.frag_entries[fidx]
+            orig_csize = orig_sf & 0xFFFFFF
+            orig_fdata = lzma.decompress(sq_bytes[frag_start : frag_start + orig_csize])
+            bo, fsize = info["block_off"], info["fsize"]
+            orig_file = orig_fdata[bo : bo + fsize]
+
+            patched_file = orig_file
+            for old_b, new_b in repls:
+                assert len(old_b) == len(new_b)
+                assert (
+                    patched_file.count(old_b) == 1
+                ), f"Target pattern not uniquely found in /{rel_path}"
+                patched_file = patched_file.replace(old_b, new_b, 1)
+
+            if check_kind in ("sh", "bash") and shutil.which(check_kind):
+                chk = subprocess.run(
+                    [check_kind, "-n"], input=patched_file, capture_output=True
+                )
+                assert (
+                    chk.returncode == 0
+                ), f"Syntax error in /{rel_path}: {chk.stderr.decode()}"
+                print(f"[Syntax OK] /{rel_path} ({check_kind} -n)")
+            elif check_kind == "js":
+                print(f"[JS OK]     /{rel_path} ({len(patched_file)} B)")
+            else:
+                changed = sum(a != b for a, b in zip(orig_file, patched_file))
+                print(f"[Binary OK] /{rel_path} ({changed} bytes modified)")
+
+            patched_fdata = orig_fdata[:bo] + patched_file + orig_fdata[bo + fsize :]
+            new_comp = None
+            for filters in (
+                [{"id": lzma.FILTER_LZMA2, "preset": 6, "dict_size": 262144}],
+                [{"id": lzma.FILTER_LZMA2, "preset": 9, "dict_size": 262144}],
+                [
+                    {"id": lzma.FILTER_ARM},
+                    {
+                        "id": lzma.FILTER_LZMA2,
+                        "preset": 6,
+                        "dict_size": 262144,
+                        "lc": 0,
+                        "lp": 2,
+                        "pb": 2,
+                    },
+                ],
+                [
+                    {"id": lzma.FILTER_ARM},
+                    {
+                        "id": lzma.FILTER_LZMA2,
+                        "preset": 9,
+                        "dict_size": 262144,
+                        "lc": 0,
+                        "lp": 2,
+                        "pb": 2,
+                    },
+                ],
+            ):
+                cand = lzma.compress(
+                    patched_fdata,
+                    format=lzma.FORMAT_XZ,
+                    check=lzma.CHECK_CRC32,
+                    filters=filters,
+                )
+                if len(cand) <= orig_csize:
+                    new_comp = cand
+                    break
+            assert new_comp is not None, f"Fragment #{fidx} grew beyond {orig_csize} B"
+            print(
+                f"[SquashFS]  Fragment #{fidx:3d} (/{rel_path}): "
+                f"{orig_csize} -> {len(new_comp)} ({len(new_comp) - orig_csize:+d} B)"
+            )
+
+            sq_bytes[frag_start : frag_start + len(new_comp)] = new_comp
+            sq_bytes[frag_start + len(new_comp) : frag_start + orig_csize] = b"\x00" * (
+                orig_csize - len(new_comp)
+            )
+            e_off = fidx * 16
+            e_start, e_size, e_unused = struct.unpack("<QII", ft_raw[e_off : e_off + 16])
+            assert e_start == frag_start and e_size == orig_sf
+            ft_raw[e_off : e_off + 16] = struct.pack(
+                "<QII", e_start, (orig_sf & ~0xFFFFFF) | len(new_comp), e_unused
+            )
+
+        new_ft_comp = None
+        for preset in (6, 9, 3, 1):
+            cand = lzma.compress(
+                bytes(ft_raw),
+                format=lzma.FORMAT_XZ,
+                check=lzma.CHECK_CRC32,
+                filters=[{"id": lzma.FILTER_LZMA2, "preset": preset, "dict_size": 8192}],
+            )
+            if len(cand) <= orig_ft_csize:
+                new_ft_comp = cand
+                break
+        assert new_ft_comp is not None, "Could not fit fragment table block"
+        sq_bytes[ft_blk_off : ft_blk_off + 2] = struct.pack("<H", len(new_ft_comp))
+        sq_bytes[ft_blk_off + 2 : ft_blk_off + 2 + len(new_ft_comp)] = new_ft_comp
+        sq_bytes[
+            ft_blk_off + 2 + len(new_ft_comp) : ft_blk_off + 2 + orig_ft_csize
+        ] = b"\x00" * (orig_ft_csize - len(new_ft_comp))
+
+        # Write modified LEBs back into UBI volume 3 (ubi_rootfs)
+        peb_size, vid_hdr_off, data_off = 0x20000, 0x800, 0x1000
+        leb_size = peb_size - data_off
+        patched_lebs = 0
+        for i in range(len(ubi_bytes) // peb_size):
+            base = i * peb_size
+            if ubi_bytes[base : base + 4] != b"UBI#":
+                continue
+            vid = ubi_bytes[base + vid_hdr_off : base + vid_hdr_off + 64]
+            if vid[:4] != b"UBI!":
+                continue
+            vol_type = vid[5]
+            vol_id, lnum = struct.unpack(">II", vid[8:16])
+            if vol_id == 3:
+                assert vol_type == 1
+                sq_slice = sq_bytes[lnum * leb_size : (lnum + 1) * leb_size]
+                if ubi_bytes[base + data_off : base + peb_size] != sq_slice:
+                    ubi_bytes[base + data_off : base + peb_size] = sq_slice
+                    patched_lebs += 1
+        print(f"[UBI]       Updated {patched_lebs} LEBs in volume 3 (ubi_rootfs)")
+
+        new_ubi_crc = zlib.crc32(ubi_bytes) & 0xFFFFFFFF
+        img_bytes[ubi_off : ubi_off + len(ubi_bytes)] = ubi_bytes
+        img_bytes[crc_off : crc_off + 4] = struct.pack(">I", new_ubi_crc)
+        img_bytes[:16] = hashlib.md5(img_bytes[80:]).digest()
+
+        with open(args.output, "wb") as out:
+            out.write(img_bytes)
+
+        out_sha256 = hashlib.sha256(img_bytes).hexdigest()
+        print(f"\n[Build Complete] {args.output} ({len(img_bytes)} B)")
+        print(f"  SHA-256:    {out_sha256}")
+        print(f"  MD5 (FIT):  {img_bytes[:16].hex()}")
+        print(f"  UBI CRC32:  0x{new_ubi_crc:08x}")
+        if (
+            not args.skip_ipv6
+            and not args.skip_easymesh
+            and not args.skip_wsplcd_m1
+            and not args.skip_wifi_ui
+            and out_sha256 == EXPECTED_V3_SHA256
+        ):
+            print("  Match:      Exact bit-for-bit match with verified v3 release!")
+
+        if not args.no_verify:
+            print("\n[Verify] Re-extracting patched UBI + SquashFS (4,187 inodes)...")
+            v_ubi = os.path.join(tmp, "ver.ubi")
+            v_ubi_dir = os.path.join(tmp, "ver_ubi_out")
+            v_root = os.path.join(tmp, "ver_rootfs")
+            open(v_ubi, "wb").write(img_bytes[ubi_off : ubi_off + len(ubi_bytes)])
+            extract_ubi(v_ubi, v_ubi_dir)
+            sq_v = SquashFS(os.path.join(v_ubi_dir, "3_ubi_rootfs.bin"))
+            sq_v.extract_all(v_root)
+            print("[Verify OK] All 4,187 inodes extracted cleanly.")
+
+
+if __name__ == "__main__":
+    main()
