@@ -42,12 +42,14 @@ sys.path.insert(0, os.path.join(SCRIPT_DIR, "tools"))
 from extract_squashfs import SquashFS  # noqa: E402
 from extract_ubi import extract_ubi  # noqa: E402
 
-EXPECTED_STOCK_SHA256 = (
-    "6a67fc9bc7d9bd80b59e04c149f5c33505c97db20634c0e0a8facfaf3b942dc1"
-)
-EXPECTED_V5_SHA256 = (
-    "016870d3241066437b590f1cef9636a1fc2e2eb452d0b40b00815015b7ecf7e9"
-)
+SUPPORTED_STOCK_SHA256 = {
+    "6a67fc9bc7d9bd80b59e04c149f5c33505c97db20634c0e0a8facfaf3b942dc1": "02.03.44",
+    "a60cd117dab5c1891e04b7988027fd80857f38a32bad834322bc64c11a280559": "02.03.45",
+}
+EXPECTED_PATCHED_SHA256 = {
+    "02.03.44": "016870d3241066437b590f1cef9636a1fc2e2eb452d0b40b00815015b7ecf7e9",
+    "02.03.45": "8a73666b24f7c20e8d0792d40422a228ccf41f9d7770e3272f4e8847f7eec882",
+}
 
 
 def pad_same_len(old_block: bytes, new_block: bytes) -> bytes:
@@ -367,13 +369,15 @@ def main():
 
     img_bytes = bytearray(open(args.input_img, "rb").read())
     in_sha256 = hashlib.sha256(img_bytes).hexdigest()
-    if in_sha256 != EXPECTED_STOCK_SHA256:
+    fw_ver = SUPPORTED_STOCK_SHA256.get(in_sha256)
+    if fw_ver is None:
+        supported = "\n".join(f"  {v}: {h}" for h, v in SUPPORTED_STOCK_SHA256.items())
         sys.exit(
-            f"Error: input SHA-256 mismatch!\n"
-            f"  Got:      {in_sha256}\n"
-            f"  Expected: {EXPECTED_STOCK_SHA256} (official GX-3000_IH-3000_02.03.44.img)"
+            f"Error: unrecognized input SHA-256!\n"
+            f"  Got: {in_sha256}\n"
+            f"Supported official Intelbras GX-3000 / IH-3000 firmwares:\n{supported}"
         )
-    print(f"[Verified] Official stock firmware SHA-256: {in_sha256}")
+    print(f"[Verified] Official stock firmware {fw_ver} SHA-256: {in_sha256}")
 
     patches = []
     if not args.skip_ipv6:
@@ -528,12 +532,20 @@ def main():
             )
 
         new_ft_comp = None
-        for preset in (6, 9, 3, 1):
+        for filters in (
+            [{"id": lzma.FILTER_LZMA2, "preset": 6, "dict_size": 8192}],
+            [{"id": lzma.FILTER_LZMA2, "preset": 9, "dict_size": 8192}],
+            [{"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME, "dict_size": 8192}],
+            [{"id": lzma.FILTER_LZMA2, "preset": 6, "dict_size": 8192, "lc": 0, "lp": 2, "pb": 2}],
+            [{"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME, "dict_size": 8192, "lc": 0, "lp": 2, "pb": 2}],
+            [{"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME, "dict_size": 8192, "lc": 0, "lp": 0, "pb": 2}],
+            [{"id": lzma.FILTER_LZMA2, "preset": 9 | lzma.PRESET_EXTREME, "dict_size": 8192, "lc": 1, "lp": 1, "pb": 2}],
+        ):
             cand = lzma.compress(
                 bytes(ft_raw),
                 format=lzma.FORMAT_XZ,
                 check=lzma.CHECK_CRC32,
-                filters=[{"id": lzma.FILTER_LZMA2, "preset": preset, "dict_size": 8192}],
+                filters=filters,
             )
             if len(cand) <= orig_ft_csize:
                 new_ft_comp = cand
@@ -579,19 +591,21 @@ def main():
         print(f"  SHA-256:    {out_sha256}")
         print(f"  MD5 (FIT):  {img_bytes[:16].hex()}")
         print(f"  UBI CRC32:  0x{new_ubi_crc:08x}")
+        exp_out = EXPECTED_PATCHED_SHA256.get(fw_ver)
         if (
-            not args.skip_ipv6
+            exp_out
+            and not args.skip_ipv6
             and not args.skip_easymesh
             and not args.skip_wsplcd_m1
             and not args.skip_wifi_ui
             and not args.skip_wps_persist
             and not args.skip_disable_fota
-            and out_sha256 == EXPECTED_V5_SHA256
+            and out_sha256 == exp_out
         ):
-            print("  Match:      Exact bit-for-bit match with verified v5 release!")
+            print(f"  Match:      Exact bit-for-bit match with verified {fw_ver} patched release!")
 
         if not args.no_verify:
-            print("\n[Verify] Re-extracting patched UBI + SquashFS (4,187 inodes)...")
+            print(f"\n[Verify] Re-extracting patched UBI + SquashFS ({sq.inodes} inodes)...")
             v_ubi = os.path.join(tmp, "ver.ubi")
             v_ubi_dir = os.path.join(tmp, "ver_ubi_out")
             v_root = os.path.join(tmp, "ver_rootfs")
@@ -599,7 +613,7 @@ def main():
             extract_ubi(v_ubi, v_ubi_dir)
             sq_v = SquashFS(os.path.join(v_ubi_dir, "3_ubi_rootfs.bin"))
             sq_v.extract_all(v_root)
-            print("[Verify OK] All 4,187 inodes extracted cleanly.")
+            print(f"[Verify OK] All {sq_v.inodes} inodes extracted cleanly.")
 
 
 if __name__ == "__main__":
