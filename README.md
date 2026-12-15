@@ -16,6 +16,7 @@ A standalone, **Bring-Your-Own-Firmware (BYOF)** Python patcher for the **Intelb
 | 4 | `/usr/sbin/wsplcd-map` | **Zeroed WSC M1 capability flags (ARM32 binary bug):** Patches 11 instructions (45 bytes) so `wsplcd-map` advertises spec-compliant WSC M1 attributes (`AuthTypeFlags=0x0023`, `EncrTypeFlags=0x000d`, `ConnTypeFlags=0x01`, `ConfigMethods=0x0680`, `WPSState=0x02`, `OSVersion`) instead of `0x0000`. |
 | 5 | `/webapps/web/js/pages/Wifi_Configuration.js` | **Unlock Extender Wi-Fi settings:** Unlocks SSID, security mode, password, and Dual Band fields on the **Básico** Wi-Fi page when in Extender (Agent) mode, while keeping **Ocultar SSID** disabled to prevent the `hostapd.sh` WPS hang. |
 | 6 | `/lib/wifi/wpa_supplicant.sh` | **WPS backhaul reboot persistence:** Keeps `TKIP` in `group=` even when `sae=1` is saved by `wps-supplicant-update-uci`, fixing `ath1` failing to auto-reconnect on reboot to upstream APs whose group cipher is TKIP (e.g., Huawei `Easymesh_Backhaul*`). |
+| 7 | `/etc/rc.local` & `/usr/bin/fota.sh` | **Disable automatic cloud OTA (FOTA) updates:** Prevents the `fota` daemon from auto-flashing official Intelbras updates over your patched firmware. Manual WebUI firmware uploads (`sysupgrade`) remain 100% functional. |
 
 ---
 
@@ -35,10 +36,10 @@ A standalone, **Bring-Your-Own-Firmware (BYOF)** Python patcher for the **Intelb
 python3 patch_ih3000.py GX-3000_IH-3000_02.03.44.img -o GX-3000_IH-3000_02.03.44-patched.img
 ```
 
-With all 6 default fixes enabled, the script produces a deterministic, verified image:
-- **Output SHA-256:** `cf2cb67ad091a4eb814b0e62dd7beb62c1e2ad648e43e0deba0e4fb859b5ba64`
-- **FIT Header MD5:** `aeab645307342cf299504debdef61363`
-- **UBI Volume CRC32:** `0x44cd9b8d`
+With all 7 default fixes enabled, the script produces a deterministic, verified image:
+- **Output SHA-256:** `016870d3241066437b590f1cef9636a1fc2e2eb452d0b40b00815015b7ecf7e9`
+- **FIT Header MD5:** `71e3e822bb1cbfc1d5b81143ec6d9bb2`
+- **UBI Volume CRC32:** `0x7a541016`
 
 ### Optional Flags
 
@@ -50,7 +51,7 @@ python3 patch_ih3000.py GX-3000_IH-3000_02.03.44.img \
   -o custom-patched.img
 ```
 
-Run `python3 patch_ih3000.py --help` to see all options (`--skip-ipv6`, `--skip-easymesh`, `--skip-wsplcd-m1`, `--skip-wifi-ui`, `--skip-wps-persist`, `--no-verify`).
+Run `python3 patch_ih3000.py --help` to see all options (`--skip-ipv6`, `--skip-easymesh`, `--skip-wsplcd-m1`, `--skip-wifi-ui`, `--skip-wps-persist`, `--skip-disable-fota`, `--no-verify`).
 
 ---
 

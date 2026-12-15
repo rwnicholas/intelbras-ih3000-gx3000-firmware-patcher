@@ -45,8 +45,8 @@ from extract_ubi import extract_ubi  # noqa: E402
 EXPECTED_STOCK_SHA256 = (
     "6a67fc9bc7d9bd80b59e04c149f5c33505c97db20634c0e0a8facfaf3b942dc1"
 )
-EXPECTED_V4_SHA256 = (
-    "cf2cb67ad091a4eb814b0e62dd7beb62c1e2ad648e43e0deba0e4fb859b5ba64"
+EXPECTED_V5_SHA256 = (
+    "016870d3241066437b590f1cef9636a1fc2e2eb452d0b40b00815015b7ecf7e9"
 )
 
 
@@ -243,6 +243,12 @@ WPASUPP_NEW = pad_same_len(
 """,
 )
 
+# Disable automatic cloud FOTA daemon/trigger (manual WebUI upgrades unaffected)
+RCLOCAL_OLD = b"# for modem fota detect\nfota -t &\n"
+RCLOCAL_NEW = pad_same_len(RCLOCAL_OLD, b"# fota disabled\n# fota -t &\n")
+FOTASH_OLD = b"fota ipq5018 upgrade &"
+FOTASH_NEW = b"exit 0 # fota disabled"
+
 
 def parse_fit_ubi_and_crc(img_bytes: bytes):
     """Locate the UBI data payload and its hash@1 CRC32 field inside the FIT image."""
@@ -345,6 +351,11 @@ def main():
         help="Skip wpa_supplicant.sh WPS bSTA reboot persistence fix",
     )
     parser.add_argument(
+        "--skip-disable-fota",
+        action="store_true",
+        help="Keep automatic cloud FOTA daemon enabled",
+    )
+    parser.add_argument(
         "--no-verify",
         action="store_true",
         help="Skip full 4,187-inode post-build verification",
@@ -400,6 +411,9 @@ def main():
                 "sh",
             )
         )
+    if not args.skip_disable_fota:
+        patches.append((["etc", "rc.local"], [(RCLOCAL_OLD, RCLOCAL_NEW)], "sh"))
+        patches.append((["usr", "bin", "fota.sh"], [(FOTASH_OLD, FOTASH_NEW)], "sh"))
 
     if not patches:
         sys.exit("Nothing to patch (all fixes skipped).")
@@ -571,9 +585,10 @@ def main():
             and not args.skip_wsplcd_m1
             and not args.skip_wifi_ui
             and not args.skip_wps_persist
-            and out_sha256 == EXPECTED_V4_SHA256
+            and not args.skip_disable_fota
+            and out_sha256 == EXPECTED_V5_SHA256
         ):
-            print("  Match:      Exact bit-for-bit match with verified v4 release!")
+            print("  Match:      Exact bit-for-bit match with verified v5 release!")
 
         if not args.no_verify:
             print("\n[Verify] Re-extracting patched UBI + SquashFS (4,187 inodes)...")
