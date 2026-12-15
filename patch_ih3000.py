@@ -45,8 +45,8 @@ from extract_ubi import extract_ubi  # noqa: E402
 EXPECTED_STOCK_SHA256 = (
     "6a67fc9bc7d9bd80b59e04c149f5c33505c97db20634c0e0a8facfaf3b942dc1"
 )
-EXPECTED_V3_SHA256 = (
-    "b1138f343551692a0151a18e4de43ff69253046b6c3c5cc858ec5bc0dd9b93d9"
+EXPECTED_V4_SHA256 = (
+    "cf2cb67ad091a4eb814b0e62dd7beb62c1e2ad648e43e0deba0e4fb859b5ba64"
 )
 
 
@@ -212,6 +212,37 @@ WIFI_JS_NEW = (
     b"\t\t\t}\n"
 )
 
+# Fix WPS bSTA reboot persistence when AP uses TKIP group cipher with sae=1
+WPASUPP_OLD = b"""\t\tif [ $sae -ne 1 ] && [ $owe -ne 1 ] && [ $dpp -ne 1 ]
+\t\tthen
+\t\t\tcase "$pairwise" in
+\t\t\t\t*CCMP-256*) group="group=CCMP-256 GCMP-256 GCMP CCMP TKIP";;
+\t\t\t\t*GCMP-256*) group="group=GCMP-256 GCMP CCMP TKIP";;
+\t\t\t\t*GCMP*) group="group=GCMP CCMP TKIP";;
+\t\t\t\t*CCMP*) group="group=CCMP TKIP";;
+\t\t\t\t*TKIP*) group="group=TKIP";;
+\t\t\tesac
+\t\telse
+\t\t\tcase "$pairwise" in
+\t\t\t\t*CCMP-256*) group="group=CCMP-256 GCMP-256 GCMP CCMP";;
+\t\t\t\t*GCMP-256*) group="group=GCMP-256 GCMP CCMP";;
+\t\t\t\t*GCMP*) group="group=GCMP CCMP";;
+\t\t\t\t*CCMP*) group="group=CCMP";;
+\t\t\tesac
+\t\tfi
+"""
+WPASUPP_NEW = pad_same_len(
+    WPASUPP_OLD,
+    b"""\t\tcase "$pairwise" in
+\t\t\t*CCMP-256*) group="group=CCMP-256 GCMP-256 GCMP CCMP TKIP";;
+\t\t\t*GCMP-256*) group="group=GCMP-256 GCMP CCMP TKIP";;
+\t\t\t*GCMP*) group="group=GCMP CCMP TKIP";;
+\t\t\t*CCMP*) group="group=CCMP TKIP";;
+\t\t\t*TKIP*) group="group=TKIP";;
+\t\tesac
+""",
+)
+
 
 def parse_fit_ubi_and_crc(img_bytes: bytes):
     """Locate the UBI data payload and its hash@1 CRC32 field inside the FIT image."""
@@ -309,6 +340,11 @@ def main():
         help="Skip Extender Wi-Fi Basic UI unlock",
     )
     parser.add_argument(
+        "--skip-wps-persist",
+        action="store_true",
+        help="Skip wpa_supplicant.sh WPS bSTA reboot persistence fix",
+    )
+    parser.add_argument(
         "--no-verify",
         action="store_true",
         help="Skip full 4,187-inode post-build verification",
@@ -354,6 +390,14 @@ def main():
                 ["webapps", "web", "js", "pages", "Wifi_Configuration.js"],
                 [(WIFI_JS_OLD, WIFI_JS_NEW)],
                 "js",
+            )
+        )
+    if not args.skip_wps_persist:
+        patches.append(
+            (
+                ["lib", "wifi", "wpa_supplicant.sh"],
+                [(WPASUPP_OLD, WPASUPP_NEW)],
+                "sh",
             )
         )
 
@@ -526,9 +570,10 @@ def main():
             and not args.skip_easymesh
             and not args.skip_wsplcd_m1
             and not args.skip_wifi_ui
-            and out_sha256 == EXPECTED_V3_SHA256
+            and not args.skip_wps_persist
+            and out_sha256 == EXPECTED_V4_SHA256
         ):
-            print("  Match:      Exact bit-for-bit match with verified v3 release!")
+            print("  Match:      Exact bit-for-bit match with verified v4 release!")
 
         if not args.no_verify:
             print("\n[Verify] Re-extracting patched UBI + SquashFS (4,187 inodes)...")
