@@ -379,6 +379,41 @@ fi
 """,
 )
 
+# Sync WebUI-saved AP SSID/password (written to @wifi-iface[1] in Extender mode) to both 2.4G & 5G AP VAPs
+REPACD_SON_AP_OLD = b"""        if [ -n "$name" ]; then
+            # In case of auto config, this will be the fronthaul+backhaul AP VAP
+            # However in manual config, this can be the fronthaul VAP
+            # In manual cofig user sets this flag
+            # We use repacd_auto_create_vaps to distinguish the two cases
+            if [ "$repacd_auto_create_vaps" -eq 1 -a $traffic_separation_enabled -eq 0 ]; then
+                uci_set wireless "$name" backhaul_ap '1'
+
+                # wps_cred_add_sae parameter is needed for host wps enhc to
+                # take care of overwriting credentials to Backhaul AP VAP
+                if [ "$hyfi_mode" = "HYCLIENT" ]; then
+                    __repacd_update_vap_param "$name" wps_cred_add_sae '1'
+                fi
+            fi
+
+            __repacd_init_vap "$name" $device 'ap' "$ssid" "$encryption" "$key" "$addi_vap"
+"""
+REPACD_SON_AP_NEW = pad_same_len(
+    REPACD_SON_AP_OLD,
+    b"""        if [ -n "$name" ]; then
+            if [ "$repacd_auto_create_vaps" -eq 1 -a $traffic_separation_enabled -eq 0 ]; then
+                uci_set wireless "$name" backhaul_ap '1'
+                [ "$hyfi_mode" = "HYCLIENT" ] && __repacd_update_vap_param "$name" wps_cred_add_sae '1'
+            fi
+            local as="$ssid" ae="$encryption" ak="$key" us
+            us=$(uci -q get wireless.@wifi-iface[1].ssid)
+            if [ -n "$us" ] && [ "${us#whc-}" = "$us" ]; then
+                as="$us"; ae=$(uci -q get wireless.@wifi-iface[1].encryption); ak=$(uci -q get wireless.@wifi-iface[1].key)
+                [ -z "$ae" ] && ae='psk2+ccmp'
+            fi
+            __repacd_init_vap "$name" $device 'ap' "$as" "$ae" "$ak" "$addi_vap"
+""",
+)
+
 # Preserve STA paired credentials (don't overwrite STA with AP SSID) and don't poison bssid with 00:00:00:00:00:00
 REPACD_SON_STA_OLD = b"""        name=$(eval "echo \\$${device}_sta")
         if [ -z "$name" ] && [ "$repacd_auto_create_vaps" -eq 1 ] && \\
@@ -692,6 +727,7 @@ def main():
             (
                 ["lib", "functions", "repacd-son.sh"],
                 [
+                    (REPACD_SON_AP_OLD, REPACD_SON_AP_NEW),
                     (REPACD_SON_STA_OLD, REPACD_SON_STA_NEW),
                     (REPACD_SON_BSSID_OLD, REPACD_SON_BSSID_NEW),
                 ],
