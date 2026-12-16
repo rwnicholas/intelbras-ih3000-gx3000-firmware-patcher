@@ -245,6 +245,34 @@ WPASUPP_NEW = pad_same_len(
 """,
 )
 
+# Fix empty multi_ap_backhaul_sta= and out-of-range multi_ap_profile=0 in non-MAP (ExtAP) mode
+WPASUPP_MAP_OLD = b"""\t# MapBSSType 128, vap is backhaul STA
+\tif [ $MapBSSType -eq 128 ]; then
+\t\tmulti_ap_backhaul_sta=1
+\t\tif [ "$map" -ge 2 ]; then
+\t\t\twps_cred_add_sae=1
+\t\t\tconfig_get vlan_bridge "$vif" vlan_bridge
+\t\t\tif [ -n "$vlan_bridge" ]; then
+\t\t\t\tconfig_set "$vif" bridge "$vlan_bridge"
+\t\t\tfi
+\t\tfi
+\tfi
+"""
+WPASUPP_MAP_NEW = pad_same_len(
+    WPASUPP_MAP_OLD,
+    b"""\tmulti_ap_backhaul_sta=0
+\t[ "${map:-0}" -lt 1 ] && map=1
+\tif [ "${MapBSSType:-0}" -eq 128 ]; then
+\tmulti_ap_backhaul_sta=1
+\tif [ "$map" -ge 2 ]; then
+\twps_cred_add_sae=1
+\tconfig_get vlan_bridge "$vif" vlan_bridge
+\t[ -n "$vlan_bridge" ] && config_set "$vif" bridge "$vlan_bridge"
+\tfi
+\tfi
+""",
+)
+
 # Optional: Universal 3-address ExtAP wireless repeater mode (non-EasyMesh)
 EASYMESH_EXTAP_NEW = pad_same_len(
     EASYMESH_OLD,
@@ -639,10 +667,13 @@ def main():
             )
         )
     if not args.skip_wps_persist:
+        wpasupp_repls = [(WPASUPP_OLD, WPASUPP_NEW)]
+        if args.extap_repeater:
+            wpasupp_repls.append((WPASUPP_MAP_OLD, WPASUPP_MAP_NEW))
         patches.append(
             (
                 ["lib", "wifi", "wpa_supplicant.sh"],
-                [(WPASUPP_OLD, WPASUPP_NEW)],
+                wpasupp_repls,
                 "sh",
             )
         )
