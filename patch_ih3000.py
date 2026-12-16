@@ -245,7 +245,7 @@ WPASUPP_NEW = pad_same_len(
 """,
 )
 
-# Fix empty multi_ap_backhaul_sta= and out-of-range multi_ap_profile=0 in non-MAP (ExtAP) mode
+# Fix empty multi_ap_backhaul_sta=, out-of-range multi_ap_profile=0, and dummy bssid=00:00:00:00:00:00 in ExtAP mode
 WPASUPP_MAP_OLD = b"""\t# MapBSSType 128, vap is backhaul STA
 \tif [ $MapBSSType -eq 128 ]; then
 \t\tmulti_ap_backhaul_sta=1
@@ -257,19 +257,28 @@ WPASUPP_MAP_OLD = b"""\t# MapBSSType 128, vap is backhaul STA
 \t\t\tfi
 \t\tfi
 \tfi
+\twps_cred_add_sae=1
+
+\tconfig_get ifname "$vif" ifname
+\tconfig_get bridge "$vif" bridge
+\tconfig_get ssid "$vif" ssid
+\tconfig_get bssid "$vif" bssid
+\tbssid=${bssid:+"bssid=$bssid"}
 """
 WPASUPP_MAP_NEW = pad_same_len(
     WPASUPP_MAP_OLD,
-    b"""\tmulti_ap_backhaul_sta=0
-\t[ "${map:-0}" -lt 1 ] && map=1
+    b"""\tmulti_ap_backhaul_sta=0; [ "${map:-0}" -lt 1 ] && map=1
 \tif [ "${MapBSSType:-0}" -eq 128 ]; then
 \tmulti_ap_backhaul_sta=1
-\tif [ "$map" -ge 2 ]; then
+\t[ "$map" -ge 2 ] && { config_get vb "$vif" vlan_bridge; [ -n "$vb" ] && config_set "$vif" bridge "$vb"; }
+\tfi
 \twps_cred_add_sae=1
-\tconfig_get vlan_bridge "$vif" vlan_bridge
-\t[ -n "$vlan_bridge" ] && config_set "$vif" bridge "$vlan_bridge"
-\tfi
-\tfi
+\tconfig_get ifname "$vif" ifname
+\tconfig_get bridge "$vif" bridge
+\tconfig_get ssid "$vif" ssid
+\tconfig_get bssid "$vif" bssid
+\t[ "$bssid" = "00:00:00:00:00:00" ] && bssid=
+\tbssid=${bssid:+"bssid=$bssid"}
 """,
 )
 
@@ -466,6 +475,59 @@ is_section_ifname() {
 """,
 )
 
+WPS_UPDATE_UCI_VER_OLD = b"""\tcase "${proto_key_str}" in
+\t\t"RSN WPA-PSK")
+\t\t\twpa_version="WPA2-PSK"
+\t\t\t;;
+
+\t\t"WPA WPA-PSK")
+\t\t\twpa_version="WPA-PSK"
+\t\t\t;;
+
+\t\t"RSN WPA-PSK SAE")
+\t\t\twpa_version="WPA3-PSK"
+\t\t\t;;
+
+\t\t"RSN SAE")
+\t\t\twpa_version="WPA3-SAE"
+\t\t\t;;
+
+\t\t# Since the proto key does not appear when no encryption
+\t\t# is being used, we need to match against all possible
+\t\t# combinations since the proto might have been extracted
+\t\t# from a previous network section.
+\t\t" NONE"|"RSN NONE"|"WPA NONE")
+\t\t\twpa_version="NONE"
+\t\t\t;;
+\tesac
+"""
+WPS_UPDATE_UCI_VER_NEW = pad_same_len(
+    WPS_UPDATE_UCI_VER_OLD,
+    b"""\tcase "${proto_key_str}" in
+\t\t*WPA-PSK*) wpa_version="WPA2-PSK" ;;
+\t\t*SAE*) wpa_version="WPA3-SAE" ;;
+\t\t*NONE*) wpa_version="NONE" ;;
+\t\t*) wpa_version="WPA2-PSK" ;;
+\tesac
+""",
+)
+
+WPS_UPDATE_UCI_KEY_OLD = b"""\t\t\tWPA2-PSK)
+\t\t\t\tuci set wireless.${sect}.encryption='psk2'
+\t\t\t\tuci set wireless.${sect}.key=$psk
+\t\t\t\tfor intf in $IFNAME_OVERWRITE_AP; do
+\t\t\t\t\twps_pbc_enhc_overwrite_ap_settings $intf $ssid WPA2PSK CCMP $psk
+\t\t\t\tdone
+"""
+WPS_UPDATE_UCI_KEY_NEW = pad_same_len(
+    WPS_UPDATE_UCI_KEY_OLD,
+    b"""\t\t\tWPA2-PSK)
+\t\t\t\tuci set wireless.${sect}.encryption='psk2'
+\t\t\t\tuci set wireless.${sect}.sae='0'
+\t\t\t\tuci set wireless.${sect}.key="$psk"
+""",
+)
+
 # Disable automatic cloud FOTA daemon/trigger (manual WebUI upgrades unaffected)
 RCLOCAL_OLD = b"# for modem fota detect\nfota -t &\n"
 RCLOCAL_NEW = pad_same_len(RCLOCAL_OLD, b"# fota disabled\n# fota -t &\n")
@@ -646,7 +708,11 @@ def main():
         patches.append(
             (
                 ["lib", "wifi", "wps-supplicant-update-uci"],
-                [(WPS_UPDATE_UCI_OLD, WPS_UPDATE_UCI_NEW)],
+                [
+                    (WPS_UPDATE_UCI_OLD, WPS_UPDATE_UCI_NEW),
+                    (WPS_UPDATE_UCI_VER_OLD, WPS_UPDATE_UCI_VER_NEW),
+                    (WPS_UPDATE_UCI_KEY_OLD, WPS_UPDATE_UCI_KEY_NEW),
+                ],
                 "sh",
             )
         )
@@ -706,6 +772,7 @@ def main():
             lzma.decompress(sq_bytes[ft_blk_off + 2 : ft_blk_off + 2 + orig_ft_csize])
         )
 
+        frag_max_csize = {}
         for parts, repls, check_kind in patches:
             rel_path = "/".join(parts)
             _, info = find_inode(sq, sq.root_inode, parts)
@@ -713,6 +780,7 @@ def main():
             fidx = info["frag"]
             frag_start, orig_sf = sq.frag_entries[fidx]
             orig_csize = orig_sf & 0xFFFFFF
+            max_csize = frag_max_csize.setdefault(fidx, orig_csize)
             orig_fdata = lzma.decompress(sq_bytes[frag_start : frag_start + orig_csize])
             bo, fsize = info["block_off"], info["fsize"]
             orig_file = orig_fdata[bo : bo + fsize]
@@ -773,18 +841,18 @@ def main():
                     check=lzma.CHECK_CRC32,
                     filters=filters,
                 )
-                if len(cand) <= orig_csize:
+                if len(cand) <= max_csize:
                     new_comp = cand
                     break
-            assert new_comp is not None, f"Fragment #{fidx} grew beyond {orig_csize} B"
+            assert new_comp is not None, f"Fragment #{fidx} grew beyond {max_csize} B"
             print(
                 f"[SquashFS]  Fragment #{fidx:3d} (/{rel_path}): "
-                f"{orig_csize} -> {len(new_comp)} ({len(new_comp) - orig_csize:+d} B)"
+                f"{orig_csize} -> {len(new_comp)} ({len(new_comp) - max_csize:+d} B vs slot)"
             )
 
             sq_bytes[frag_start : frag_start + len(new_comp)] = new_comp
-            sq_bytes[frag_start + len(new_comp) : frag_start + orig_csize] = b"\x00" * (
-                orig_csize - len(new_comp)
+            sq_bytes[frag_start + len(new_comp) : frag_start + max_csize] = b"\x00" * (
+                max_csize - len(new_comp)
             )
             e_off = fidx * 16
             e_start, e_size, e_unused = struct.unpack("<QII", ft_raw[e_off : e_off + 16])
