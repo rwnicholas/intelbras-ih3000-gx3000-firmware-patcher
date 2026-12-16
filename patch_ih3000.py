@@ -393,6 +393,51 @@ REPACD_WIFIMON_LED_NEW = pad_same_len(
 """,
 )
 
+# Fix wps-supplicant-update-uci failing to find STA UCI section when ifname is unset in /etc/config/wireless
+WPS_UPDATE_UCI_OLD = b"""if [ $CMD = "CONNECTED" ]; then
+\tker_ver=`uname -r |cut -d. -f1`
+\tif [ $ker_ver == 5 ]; then
+\t\t. /sbin/wifi config
+\telse
+\t\t. /sbin/wifi detect
+\tfi
+fi
+
+parent=$(cat /sys/class/net/${IFNAME}/parent)
+
+is_section_ifname() {
+\tlocal config=$1
+\tlocal ifname
+\tconfig_get ifname "$config" ifname
+\t[ "${ifname}" = "$2" ] && eval "$3=$config"
+}
+
+# Obtain the named configuration value in the supplicant config file,
+# stripping off any double quotes.
+#
+# Return the value in the config_val global variable.
+"""
+WPS_UPDATE_UCI_NEW = pad_same_len(
+    WPS_UPDATE_UCI_OLD,
+    b"""if [ "$CMD" = "CONNECTED" ]; then
+\t. /lib/functions.sh
+\tconfig_load wireless
+fi
+
+parent=$(cat /sys/class/net/${IFNAME}/parent)
+
+is_section_ifname() {
+\tlocal config=$1 ifname dev mode
+\tconfig_get ifname "$config" ifname
+\tconfig_get dev "$config" device
+\tconfig_get mode "$config" mode
+\tif [ "$ifname" = "$2" ] || { [ "$dev" = "$parent" ] && [ "$mode" = "sta" ]; }; then
+\t\teval "$3=$config"
+\tfi
+}
+""",
+)
+
 # Disable automatic cloud FOTA daemon/trigger (manual WebUI upgrades unaffected)
 RCLOCAL_OLD = b"# for modem fota detect\nfota -t &\n"
 RCLOCAL_NEW = pad_same_len(RCLOCAL_OLD, b"# fota disabled\n# fota -t &\n")
@@ -570,6 +615,13 @@ def main():
                 "sh",
             )
         )
+        patches.append(
+            (
+                ["lib", "wifi", "wps-supplicant-update-uci"],
+                [(WPS_UPDATE_UCI_OLD, WPS_UPDATE_UCI_NEW)],
+                "sh",
+            )
+        )
     if not args.skip_wsplcd_m1:
         patches.append(
             (
@@ -706,9 +758,11 @@ def main():
             e_off = fidx * 16
             e_start, e_size, e_unused = struct.unpack("<QII", ft_raw[e_off : e_off + 16])
             assert e_start == frag_start and e_size == orig_sf
+            new_sf = (orig_sf & ~0xFFFFFF) | len(new_comp)
             ft_raw[e_off : e_off + 16] = struct.pack(
-                "<QII", e_start, (orig_sf & ~0xFFFFFF) | len(new_comp), e_unused
+                "<QII", e_start, new_sf, e_unused
             )
+            sq.frag_entries[fidx] = (frag_start, new_sf)
 
         new_ft_comp = None
         for filters in (
