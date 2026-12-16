@@ -342,6 +342,57 @@ fi
 """,
 )
 
+# Preserve STA paired credentials (don't overwrite STA with AP SSID) and don't poison bssid with 00:00:00:00:00:00
+REPACD_SON_STA_OLD = b"""        name=$(eval "echo \\$${device}_sta")
+        if [ -z "$name" ] && [ "$repacd_auto_create_vaps" -eq 1 ] && \\
+           [ "$traffic_separation_active" -eq 0 ] && [ "$hyfi_mode" = "HYCLIENT" ]; then
+            # No existing entry; create a new one.
+            name=$(uci add wireless wifi-iface)
+            config_changed=1
+        fi
+
+        if [ -n "$name" ] && [ "$hyfi_mode" = "HYCLIENT" ]; then
+            __repacd_init_vap "$name" $device 'sta' "$ssid" "$encryption" "$key" '0'
+"""
+REPACD_SON_STA_NEW = pad_same_len(
+    REPACD_SON_STA_OLD,
+    b""" name=$(eval "echo \\$${device}_sta")
+ if [ -z "$name" ] && [ "$repacd_auto_create_vaps" -eq 1 ] && [ "$traffic_separation_active" -eq 0 ] && [ "$hyfi_mode" = "HYCLIENT" ]; then
+  name=$(uci add wireless wifi-iface); config_changed=1
+ fi
+ if [ -n "$name" ] && [ "$hyfi_mode" = "HYCLIENT" ]; then
+  local cs=$(uci -q get wireless.$name.ssid)
+  [ -n "$cs" ] && [ "${cs#whc-}" = "$cs" ] || __repacd_init_vap "$name" $device 'sta' "$ssid" "$encryption" "$key" '0'
+""",
+)
+
+REPACD_SON_BSSID_OLD = b"""    if [ "$mode" = "sta" ]; then
+        uci_set wireless "$config" bssid "$bssid"
+        __repacd_echo "Set VAP $config to bssid=$bssid"
+    fi
+"""
+REPACD_SON_BSSID_NEW = pad_same_len(
+    REPACD_SON_BSSID_OLD,
+    b"""    if [ "$mode" = "sta" ]; then
+        uci -q delete "wireless.${config}.bssid"
+        __repacd_echo "Cleared VAP $config bssid"
+    fi
+""",
+)
+
+REPACD_WIFIMON_LED_OLD = b"""    if [ "$associated" -gt 0 -o "$resolving" -gt 0 ]; then
+        # Only update the LED state if we transitioned from not associated
+        # to associated.
+        if [ "$last_assoc_state" -eq 0 ]; then
+"""
+REPACD_WIFIMON_LED_NEW = pad_same_len(
+    REPACD_WIFIMON_LED_OLD,
+    b"""    if [ "$associated" -gt 0 -o "$resolving" -gt 0 ]; then
+        echo "${sta_iface_5g:-$sta_iface_24g}" > /tmp/slave_uplink_inf
+        if [ "$last_assoc_state" -eq 0 ]; then
+""",
+)
+
 # Disable automatic cloud FOTA daemon/trigger (manual WebUI upgrades unaffected)
 RCLOCAL_OLD = b"# for modem fota detect\nfota -t &\n"
 RCLOCAL_NEW = pad_same_len(RCLOCAL_OLD, b"# fota disabled\n# fota -t &\n")
@@ -499,6 +550,23 @@ def main():
             (
                 ["etc", "hotplug.d", "button", "52-wps-supplicant"],
                 [(WPS_SUPP_BTN_OLD, WPS_SUPP_BTN_NEW)],
+                "sh",
+            )
+        )
+        patches.append(
+            (
+                ["lib", "functions", "repacd-son.sh"],
+                [
+                    (REPACD_SON_STA_OLD, REPACD_SON_STA_NEW),
+                    (REPACD_SON_BSSID_OLD, REPACD_SON_BSSID_NEW),
+                ],
+                "sh",
+            )
+        )
+        patches.append(
+            (
+                ["lib", "functions", "repacd-wifimon.sh"],
+                [(REPACD_WIFIMON_LED_OLD, REPACD_WIFIMON_LED_NEW)],
                 "sh",
             )
         )
