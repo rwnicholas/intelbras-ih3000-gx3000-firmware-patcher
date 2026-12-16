@@ -248,11 +248,18 @@ WPASUPP_NEW = pad_same_len(
 # Optional: Universal 3-address ExtAP wireless repeater mode (non-EasyMesh)
 EASYMESH_EXTAP_NEW = pad_same_len(
     EASYMESH_OLD,
-    b"""        uci set wsplcd.config.MapMaxBss=4
+    b"""        while uci -q delete wireless.@wifi-iface[0]; do :; done
+        uci commit wireless
+        uci set hyd.config.Mode='HYCLIENT'
+        uci set ezmesh.config.Mode='HYCLIENT'
+        uci commit hyd
+        uci set wsplcd.config.MapMaxBss=4
         uci commit wsplcd
 
         uci set repacd.repacd.Enable=1
         uci set repacd.repacd.Ezmesh='0'
+        uci set repacd.repacd.Role='NonCAP'
+        uci set repacd.repacd.DeviceType='RE'
         uci set repacd.repacd.ConfigREMode='extap'
         uci set repacd.repacd.DefaultREMode='extap'
         uci set repacd.MAPConfig.FirstConfigRequired=0
