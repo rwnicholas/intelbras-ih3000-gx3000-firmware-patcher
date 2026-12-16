@@ -51,7 +51,9 @@ python3 patch_ih3000.py GX-3000_IH-3000_02.03.44.img \
   -o custom-patched.img
 ```
 
-Run `python3 patch_ih3000.py --help` to see all options (`--skip-ipv6`, `--skip-easymesh`, `--skip-wsplcd-m1`, `--skip-wifi-ui`, `--skip-wps-persist`, `--skip-disable-fota`, `--no-verify`).
+Run `python3 patch_ih3000.py --help` to see all options (`--skip-ipv6`, `--skip-easymesh`, `--skip-wsplcd-m1`, `--skip-wifi-ui`, `--skip-wps-persist`, `--skip-disable-fota`, `--extap-repeater`, `--no-verify`).
+
+- **`--extap-repeater`**: Switches Extender mode from EasyMesh to Qualcomm's universal 3-address **ExtAP wireless repeater** mode (`ConfigREMode='extap'`, `multi_ap=0`), allowing the IH 3000 to pair directly to any standard upstream Wi-Fi AP via WPS without relying on vendor EasyMesh backhaul.
 
 ---
 

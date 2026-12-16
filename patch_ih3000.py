@@ -245,6 +245,45 @@ WPASUPP_NEW = pad_same_len(
 """,
 )
 
+# Optional: Universal 3-address ExtAP wireless repeater mode (non-EasyMesh)
+EASYMESH_EXTAP_NEW = pad_same_len(
+    EASYMESH_OLD,
+    b"""        uci set wsplcd.config.MapMaxBss=4
+        uci commit wsplcd
+
+        uci set repacd.repacd.Enable=1
+        uci set repacd.repacd.Ezmesh='0'
+        uci set repacd.repacd.ConfigREMode='extap'
+        uci set repacd.repacd.DefaultREMode='extap'
+        uci set repacd.MAPConfig.FirstConfigRequired=0
+        uci set repacd.MAPConfig.Enable=0
+        uci set repacd.MAPConfig.MapVersionEnabled=0
+        uci set repacd.MAPConfig.MapTrafficSeparationEnable=0
+        uci set repacd.MAPConfig.NumberOfVLANSupported=0
+        uci set repacd.MAPConfig.OverrideVapConfigEnable=0
+        uci set repacd.WiFiLink.ManageVAPInd=0
+""",
+)
+
+WPS_SUPP_BTN_OLD = b"""\tconfig_get MapBSSType "$config" MapBSSType
+\tconfig_get map "$config" map
+
+\t# MapBSSType 128, vap is backhaul STA
+\tif [ $MapBSSType -eq 128 ]; then
+\t\tmulti_ap=$map
+\tfi
+"""
+WPS_SUPP_BTN_NEW = pad_same_len(
+    WPS_SUPP_BTN_OLD,
+    b"""\tconfig_get MapBSSType "$config" MapBSSType 0
+\tconfig_get map "$config" map 0
+\tmulti_ap=0
+\tif [ "$MapBSSType" -eq 128 ]; then
+\t\tmulti_ap=$map
+\tfi
+""",
+)
+
 # Disable automatic cloud FOTA daemon/trigger (manual WebUI upgrades unaffected)
 RCLOCAL_OLD = b"# for modem fota detect\nfota -t &\n"
 RCLOCAL_NEW = pad_same_len(RCLOCAL_OLD, b"# fota disabled\n# fota -t &\n")
@@ -358,6 +397,11 @@ def main():
         help="Keep automatic cloud FOTA daemon enabled",
     )
     parser.add_argument(
+        "--extap-repeater",
+        action="store_true",
+        help="Use universal 3-address ExtAP wireless repeater mode instead of EasyMesh in Extender mode",
+    )
+    parser.add_argument(
         "--no-verify",
         action="store_true",
         help="Skip full 4,187-inode post-build verification",
@@ -383,11 +427,20 @@ def main():
     if not args.skip_ipv6:
         patches.append((["lib", "netifd", "dhcpv6.script"], [(DHCPV6_OLD, DHCPV6_NEW)], "sh"))
     if not args.skip_easymesh:
-        patches.append((["lib", "easymesh.sh"], [(EASYMESH_OLD, EASYMESH_NEW)], "bash"))
+        em_new = EASYMESH_EXTAP_NEW if args.extap_repeater else EASYMESH_NEW
+        patches.append((["lib", "easymesh.sh"], [(EASYMESH_OLD, em_new)], "bash"))
         patches.append(
             (
                 ["lib", "functions", "repacd-map.sh"],
                 [(REPACD_OLD_1, REPACD_NEW_1), (REPACD_OLD_2, REPACD_NEW_2)],
+                "sh",
+            )
+        )
+    if args.extap_repeater:
+        patches.append(
+            (
+                ["etc", "hotplug.d", "button", "52-wps-supplicant"],
+                [(WPS_SUPP_BTN_OLD, WPS_SUPP_BTN_NEW)],
                 "sh",
             )
         )
@@ -600,6 +653,7 @@ def main():
             and not args.skip_wifi_ui
             and not args.skip_wps_persist
             and not args.skip_disable_fota
+            and not args.extap_repeater
             and out_sha256 == exp_out
         ):
             print(f"  Match:      Exact bit-for-bit match with verified {fw_ver} patched release!")
