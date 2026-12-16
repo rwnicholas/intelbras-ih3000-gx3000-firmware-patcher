@@ -265,22 +265,73 @@ EASYMESH_EXTAP_NEW = pad_same_len(
 """,
 )
 
-WPS_SUPP_BTN_OLD = b"""\tconfig_get MapBSSType "$config" MapBSSType
+WPS_SUPP_BTN_OLD = b"""restrict_pbc_for_sta_iface() {
+\tlocal config=$1
+\tlocal ifname
+\tconfig_get ifname "$config" ifname
+\tlocal wps_pbc_skip
+\tconfig_get wps_pbc_skip "$config" wps_pbc_skip 0
+\tlocal mode
+\tconfig_get mode "$config" mode
+
+\tconfig_get MapBSSType "$config" MapBSSType
 \tconfig_get map "$config" map
 
 \t# MapBSSType 128, vap is backhaul STA
 \tif [ $MapBSSType -eq 128 ]; then
 \t\tmulti_ap=$map
 \tfi
-"""
+
+
+\tif ([ $wps_pbc_skip -eq 0 ] && [ "$dir" = "/var/run/wpa_supplicant-$ifname" ]) ||
+\t   ([ $mode == "sta" ] && iwconfig $ifname | head -2 | tail -1 | grep -q "Not-Associated" ); then
+\t\twpa_cli -p "$dir" wps_pbc multi_ap=$multi_ap
+\t\t[ -f $pid ] || {
+\t\t\twpa_cli -p"$dir" -a/lib/wifi/wps-supplicant-update-uci -P$pid -B
+\t\t}
+\tfi
+}
+
+pid=
+if [ "$ACTION" = "pressed" -a "$BUTTON" = "wps" ]; then
+    [ -r /var/run/son_active ] && exit 0
+\tif [ -r /var/run/wifi-wps-enhc-extn.conf ] &&
+\t\t[ ! -r /var/run/son.conf ]; then
+\t\texit 0
+\tfi
+\tconfig_load wireless
+\tfor dir in /var/run/wpa_supplicant-*; do
+\t\t[ -d "$dir" ] || continue
+\t\tpid=/var/run/wps-hotplug-${dir#"/var/run/wpa_supplicant-"}.pid
+\t\tconfig_foreach restrict_pbc_for_sta_iface wifi-iface
+\tdone
+fi"""
 WPS_SUPP_BTN_NEW = pad_same_len(
     WPS_SUPP_BTN_OLD,
-    b"""\tconfig_get MapBSSType "$config" MapBSSType 0
-\tconfig_get map "$config" map 0
-\tmulti_ap=0
-\tif [ "$MapBSSType" -eq 128 ]; then
-\t\tmulti_ap=$map
+    b"""if [ "$ACTION" = "pressed" -a "$BUTTON" = "wps" ]; then
+\tstarted=0
+\tfor dir in /var/run/wpa_supplicant-*; do
+\t\t[ -d "$dir" ] || continue
+\t\tpid=/var/run/wps-hotplug-${dir#"/var/run/wpa_supplicant-"}.pid
+\t\twpa_cli -p "$dir" wps_pbc
+\t\t[ -f "$pid" ] || wpa_cli -p"$dir" -a/lib/wifi/wps-supplicant-update-uci -P"$pid" -B
+\t\tstarted=1
+\tdone
+\tif [ "$started" -eq 1 ]; then
+\t\techo 1 > /tmp/wps_in_progress
+\t\t(
+\t\t\ti=0
+\t\t\twhile [ $i -lt 120 ]; do
+\t\t\t\tsleep 3
+\t\t\t\ti=$((i+3))
+\t\t\t\tfor d in /var/run/wpa_supplicant-*; do
+\t\t\t\t\t[ -d "$d" ] && wpa_cli -p "$d" status 2>/dev/null | grep -q 'wpa_state=COMPLETED' && break 2
+\t\t\t\tdone
+\t\t\tdone
+\t\t\techo 0 > /tmp/wps_in_progress
+\t\t) &
 \tfi
+fi
 """,
 )
 
